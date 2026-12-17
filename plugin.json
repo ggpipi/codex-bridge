@@ -1,0 +1,12 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "0.2.0",
+  "description": "Bridge Antigravity with local OpenAI Codex CLI for stateful multi-turn dialogue, collaborative code review, and built-in image generation.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Start a multi-turn technical discussion with Codex about this design",
+    "Ask Codex to review my changes and iterate on feedback",
+    "Call Codex to generate an image and inspect the result"
+  ]
+}

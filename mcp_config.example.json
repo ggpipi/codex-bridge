@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "codex-bridge": {
+      "command": "<PATH_TO_PYTHON_WITH_MCP>",
+      "args": [
+        "<PATH_TO_PLUGIN_DIR>/scripts/codex_bridge_mcp.py"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}
