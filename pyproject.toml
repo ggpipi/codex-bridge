@@ -1,6 +1,6 @@
 [project]
 name = "codex-bridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Antigravity plugin and Stdio MCP server bridging the local OpenAI Codex CLI for multi-turn dialogue and image generation."
 readme = "README.md"
 requires-python = ">=3.10"

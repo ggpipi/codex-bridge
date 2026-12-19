@@ -5,11 +5,13 @@ An [Antigravity](https://antigravity.google/) plugin and Stdio **MCP server** th
 - **Stateful multi-turn conversations** (`codex exec` + `codex exec resume --json`)
 - **Collaborative code reviews & design debates** between Antigravity and Codex
 - **Built-in image generation & editing** via Codex's native `image_gen` tool (no separate `OPENAI_API_KEY` required when logged in via ChatGPT)
+- **Async job execution** (`codex_start` / `codex_poll` / `codex_cancel`) to bypass MCP client 3-minute per-call transport timeouts
+- **Pipe-safe Windows process management** (file-backed stdin/stdout/stderr, early `turn.completed` detection, and process-tree cleanup)
 - **Session discovery** across both interactive Desktop/VS Code threads (`state_5.sqlite` / `session_index.jsonl`) and headless `exec` threads
 
 ## Why This Exists
 
-Recent OpenAI Codex CLI builds (`0.171+` / `0.178+`) removed the legacy `codex mcp-server` subcommand and expose `codex exec` (with JSONL streaming + `resume`) and `app-server` instead. On Windows, Codex Desktop (`OpenAI.Codex` from Microsoft Store) and the VS Code extension also bundle `codex.exe` outside `PATH`.
+Recent OpenAI Codex CLI builds (`0.171+` / `0.178+` / `0.179+`) removed the legacy `codex mcp-server` subcommand and expose `codex exec` (with JSONL streaming + `resume`) and `app-server` instead. On Windows, Codex Desktop (`OpenAI.Codex` from Microsoft Store) and the VS Code extension also bundle `codex.exe` outside `PATH`.
 
 `codex-bridge` wraps `codex exec` cleanly behind a standard Python `FastMCP` Stdio server and automatically locates the newest installed `codex` binary.
 
@@ -17,10 +19,21 @@ Recent OpenAI Codex CLI builds (`0.171+` / `0.178+`) removed the legacy `codex m
 
 | Tool | Description |
 | :--- | :--- |
-| `codex_health` | Resolves the active `codex` executable, CLI version, login status, and whether `image_generation` is enabled. |
+| `codex_health` | Resolves the active `codex` executable, CLI version, login status, `jobs_dir`, and whether `image_generation` is enabled. |
 | `codex_list_sessions` | Reads `$CODEX_HOME/state_5.sqlite` (read-only) and `session_index.jsonl` to list recent local threads (`include_exec`, `include_archived`). |
-| `codex_chat` | Starts a new Codex session or resumes an existing `session_id` with full retained context, stdin prompt passing (`-`), `approval_policy="never"`, and optional `-i` image attachments. |
-| `codex_generate_image` | Runs Codex's built-in `image_gen` workflow (`sandbox="workspace-write"`), tracks only images created under `$CODEX_HOME/generated_images/<session_id>/`, and copies the output to `output_path` if specified. |
+| `codex_chat` | Synchronous turn runner (`default timeout_seconds=150`) using file-backed I/O so calls return cleanly before a 3-minute MCP deadline. Supports `session_id`, `sandbox`, `model`, and `-i` image attachments. |
+| `codex_start` | Starts a Codex turn asynchronously (`default timeout_seconds=600`) and returns `job_id` immediately. Pass `is_image_gen=True` (and optional `output_path`) for heavy image jobs. |
+| `codex_poll` | Polls an async job (`wait_seconds` 0–120 for clean long-polling). Returns live `elapsed_seconds`, `session_id`, `tool_events_tail`, and `partial_reply` while running, then the full result once complete. |
+| `codex_cancel` | Cancels a running async job and terminates its spawned process tree. |
+| `codex_generate_image` | Quick synchronous image generation/editing (`default timeout_seconds=165`) using Codex's built-in `image_gen` tool, tracking only images created under `$CODEX_HOME/generated_images/<session_id>/` and copying to `output_path` if specified. |
+
+## Avoiding 3-Minute MCP Timeouts
+
+Many MCP clients (including Antigravity) enforce a **3-minute (`3m0s`) per-call deadline**.
+
+- Use `codex_chat` / `codex_generate_image` for quick turns expected to finish under ~2.5 minutes.
+- Use `codex_start` followed by `codex_poll(job_id, wait_seconds=45)` for multi-step coding, rendering, or slow image jobs.
+- Under the hood, all calls redirect `stdin`/`stdout`/`stderr` to temporary files instead of OS pipes so descendant processes spawned by Codex can never deadlock `communicate()` after `turn.completed`.
 
 ## Prerequisites
 
@@ -62,7 +75,7 @@ python scripts/codex_bridge_mcp.py
 ## Multi-Window Concurrency Notes
 
 - Safe to run across multiple Antigravity windows simultaneously as long as each window passes its own explicit `session_id` (avoid `resume_last=True` when running concurrently).
-- `codex_generate_image` strictly filters new files inside `$CODEX_HOME/generated_images/<session_id>/` so concurrent sessions do not pick up each other's generated images.
+- `codex_generate_image` and `codex_start(is_image_gen=True)` strictly filter new files inside `$CODEX_HOME/generated_images/<session_id>/` so concurrent sessions do not pick up each other's generated images.
 - Avoid writing to the same `output_path` or sharing `sandbox="workspace-write"` edits on the same repository files across concurrent windows.
 
 ## Viewing Bridge Conversations in Codex

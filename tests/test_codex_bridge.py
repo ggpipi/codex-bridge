@@ -8,6 +8,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,8 +18,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import codex_bridge_mcp as mod  # noqa: E402
 
 
+def _write_fake_codex_wrapper(directory: Path, script_body: str) -> Path:
+    """Create a runnable wrapper (.cmd on Windows, sh on POSIX) invoking Python."""
+    py_script = directory / "fake_codex.py"
+    py_script.write_text(textwrap.dedent(script_body), encoding="utf-8")
+    if os.name == "nt":
+        wrapper = directory / "fake_codex.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_script}" %*\r\n',
+            encoding="utf-8",
+        )
+    else:
+        wrapper = directory / "fake_codex"
+        wrapper.write_text(
+            f'#!/usr/bin/env sh\nexec "{sys.executable}" "{py_script}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+    return wrapper
+
+
 class CodexBridgeTests(unittest.TestCase):
-    """Test helper logic, session listing, and concurrency safety."""
+    """Test helper logic, session listing, concurrency safety, and async job lifecycle."""
 
     def test_diff_generated_images_isolates_concurrent_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -86,6 +108,8 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertEqual(parsed["messages"], ["hello"])
         self.assertEqual(parsed["usage"], {"output_tokens": 5})
         self.assertEqual(parsed["errors"], ["warn"])
+        self.assertTrue(parsed["turn_completed"])
+        self.assertFalse(parsed["turn_failed"])
 
     def test_codex_list_sessions_merges_sqlite_and_index(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,43 +167,57 @@ class CodexBridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             fake_home = base / "codex_home"
+            jobs_dir = base / "jobs"
             gen_dir = fake_home / "generated_images" / "sess-img"
             gen_dir.mkdir(parents=True)
             out_file = base / "out" / "result.png"
 
-            def fake_turn_ok(**kwargs):
-                img = gen_dir / "ig_01.png"
+            ok_dir = base / "img_ok"
+            ok_dir.mkdir()
+            ok_wrapper = _write_fake_codex_wrapper(
+                ok_dir,
+                f"""
+                import json, sys
+                from pathlib import Path
+                sys.stdin.read()
+                args = sys.argv[1:]
+                out_msg = args[args.index("-o") + 1]
+                img = Path({str(gen_dir)!r}) / "ig_01.png"
                 img.write_bytes(b"NEW_PNG")
-                return {
-                    "ok": True,
-                    "session_id": "sess-img",
-                    "reply": "Done",
-                    "generated_images": [str(img.resolve())],
-                    "usage": None,
-                    "codex_exe": "mock",
-                }
+                print(json.dumps({{"type": "thread.started", "thread_id": "sess-img"}}), flush=True)
+                print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "Done"}}}}), flush=True)
+                Path(out_msg).write_text("Done", encoding="utf-8")
+                print(json.dumps({{"type": "turn.completed", "usage": {{"output_tokens": 2}}}}), flush=True)
+                """,
+            )
+            env = {
+                "CODEX_CLI_PATH": str(ok_wrapper),
+                "CODEX_HOME": str(fake_home),
+                "CODEX_BRIDGE_JOBS_DIR": str(jobs_dir),
+            }
+            with mock.patch.dict(os.environ, env):
+                res = asyncio.run(mod.codex_generate_image("draw cat", output_path=str(out_file)))
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["saved_path"], str(out_file.resolve()))
+                self.assertEqual(out_file.read_bytes(), b"NEW_PNG")
 
-            with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_home)}):
-                with mock.patch.object(mod, "_run_codex_turn_sync", side_effect=fake_turn_ok):
-                    res = asyncio.run(mod.codex_generate_image("draw cat", output_path=str(out_file)))
-                    self.assertEqual(res["saved_path"], str(out_file.resolve()))
-                    self.assertEqual(out_file.read_bytes(), b"NEW_PNG")
-
-                # If a subsequent run fails to generate a new image, stale target must not be reported as saved_path.
-                def fake_turn_empty(**kwargs):
-                    return {
-                        "ok": False,
-                        "session_id": "sess-img",
-                        "reply": "",
-                        "generated_images": [],
-                        "usage": None,
-                        "codex_exe": "mock",
-                        "error": "failed",
-                    }
-
-                with mock.patch.object(mod, "_run_codex_turn_sync", side_effect=fake_turn_empty):
-                    res2 = asyncio.run(mod.codex_generate_image("draw dog", output_path=str(out_file)))
-                    self.assertNotIn("saved_path", res2)
+            fail_dir = base / "img_fail"
+            fail_dir.mkdir()
+            fail_wrapper = _write_fake_codex_wrapper(
+                fail_dir,
+                """
+                import json, sys
+                sys.stdin.read()
+                print(json.dumps({"type": "thread.started", "thread_id": "sess-img"}), flush=True)
+                print(json.dumps({"type": "turn.failed", "error": {"message": "failed"}}), flush=True)
+                sys.exit(1)
+                """,
+            )
+            env["CODEX_CLI_PATH"] = str(fail_wrapper)
+            with mock.patch.dict(os.environ, env):
+                res2 = asyncio.run(mod.codex_generate_image("draw dog", output_path=str(out_file)))
+                self.assertFalse(res2["ok"])
+                self.assertNotIn("saved_path", res2)
 
     def test_find_codex_executable_honors_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -187,6 +225,109 @@ class CodexBridgeTests(unittest.TestCase):
             fake_exe.write_bytes(b"MZ")
             with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": str(fake_exe)}):
                 self.assertEqual(mod.find_codex_executable(), fake_exe)
+
+    def test_sync_returns_after_turn_completed_even_if_child_lingers(self) -> None:
+        """Simulate Codex finishing turn.completed while a descendant holds handles and hangs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            jobs_dir = base / "jobs"
+            fake_home = base / "codex_home"
+            fake_home.mkdir()
+            wrapper = _write_fake_codex_wrapper(
+                base,
+                """
+                import json, subprocess, sys, time
+                # Read prompt from stdin file
+                prompt = sys.stdin.read()
+                args = sys.argv[1:]
+                out_file = args[args.index("-o") + 1]
+                # Spawn a lingering grandchild inheriting stdout/stderr handles
+                subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                print(json.dumps({"type": "thread.started", "thread_id": "t-linger"}), flush=True)
+                print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"ECHO:{prompt.strip()}"}}), flush=True)
+                open(out_file, "w", encoding="utf-8").write(f"ECHO:{prompt.strip()}")
+                print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 4}}), flush=True)
+                # Hang after emitting turn.completed (mirrors stalled post-turn cleanup)
+                time.sleep(30)
+                """,
+            )
+            env = {
+                "CODEX_CLI_PATH": str(wrapper),
+                "CODEX_HOME": str(fake_home),
+                "CODEX_BRIDGE_JOBS_DIR": str(jobs_dir),
+            }
+            t0 = time.monotonic()
+            with mock.patch.dict(os.environ, env):
+                with mock.patch.object(mod, "EXIT_GRACE_SECONDS", 0.6):
+                    res = asyncio.run(mod.codex_chat("PING", timeout_seconds=15))
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["reply"], "ECHO:PING")
+            self.assertEqual(res["session_id"], "t-linger")
+            self.assertTrue(res.get("forced_exit_after_turn"))
+            self.assertLess(elapsed, 8.0)
+
+    def test_async_start_poll_and_cancel_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            jobs_dir = base / "jobs"
+            fake_home = base / "codex_home"
+            fake_home.mkdir()
+
+            # 1. Start + poll until completed
+            fast_wrapper = _write_fake_codex_wrapper(
+                base,
+                """
+                import json, sys, time
+                prompt = sys.stdin.read()
+                args = sys.argv[1:]
+                out_file = args[args.index("-o") + 1]
+                print(json.dumps({"type": "thread.started", "thread_id": "t-async"}), flush=True)
+                time.sleep(0.5)
+                print(json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}), flush=True)
+                print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ASYNC_OK"}}), flush=True)
+                open(out_file, "w", encoding="utf-8").write("ASYNC_OK")
+                print(json.dumps({"type": "turn.completed", "usage": {"output_tokens": 2}}), flush=True)
+                """,
+            )
+            env = {
+                "CODEX_CLI_PATH": str(fast_wrapper),
+                "CODEX_HOME": str(fake_home),
+                "CODEX_BRIDGE_JOBS_DIR": str(jobs_dir),
+            }
+            with mock.patch.dict(os.environ, env):
+                started = asyncio.run(mod.codex_start("run task", timeout_seconds=30))
+                self.assertTrue(started["ok"])
+                self.assertEqual(started["status"], "running")
+
+                done = asyncio.run(mod.codex_poll(started["job_id"], wait_seconds=10))
+                self.assertTrue(done["ok"])
+                self.assertEqual(done["status"], "completed")
+                self.assertEqual(done["reply"], "ASYNC_OK")
+                self.assertEqual(done["session_id"], "t-async")
+
+            # 2. Start + cancel a slow job
+            slow_dir = base / "slow"
+            slow_dir.mkdir()
+            slow_wrapper = _write_fake_codex_wrapper(
+                slow_dir,
+                """
+                import json, sys, time
+                sys.stdin.read()
+                print(json.dumps({"type": "thread.started", "thread_id": "t-slow"}), flush=True)
+                time.sleep(30)
+                """,
+            )
+            env["CODEX_CLI_PATH"] = str(slow_wrapper)
+            with mock.patch.dict(os.environ, env):
+                started2 = asyncio.run(mod.codex_start("slow task", timeout_seconds=60))
+                self.assertTrue(started2["ok"])
+                time.sleep(0.4)
+                running = asyncio.run(mod.codex_poll(started2["job_id"], wait_seconds=0))
+                self.assertEqual(running["status"], "running")
+                cancelled = asyncio.run(mod.codex_cancel(started2["job_id"]))
+                self.assertFalse(cancelled["ok"])
+                self.assertEqual(cancelled["status"], "cancelled")
 
 
 if __name__ == "__main__":
