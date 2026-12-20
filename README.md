@@ -22,7 +22,7 @@ Recent OpenAI Codex CLI builds (`0.171+` / `0.178+` / `0.179+`) removed the lega
 | `codex_health` | Resolves the active `codex` executable, CLI version, login status, `jobs_dir`, and whether `image_generation` is enabled. |
 | `codex_list_sessions` | Reads `$CODEX_HOME/state_5.sqlite` (read-only) and `session_index.jsonl` to list recent local threads (`include_exec`, `include_archived`). |
 | `codex_chat` | Synchronous turn runner (`default timeout_seconds=150`) using file-backed I/O so calls return cleanly before a 3-minute MCP deadline. Supports `session_id`, `sandbox`, `model`, and `-i` image attachments. |
-| `codex_start` | Starts a Codex turn asynchronously (`default timeout_seconds=600`) and returns `job_id` immediately. Pass `is_image_gen=True` (and optional `output_path`) for heavy image jobs. |
+| `codex_start` | Starts a Codex turn asynchronously (`default timeout_seconds=0`, i.e., **no time limit**; pass a positive number only if you want a deadline) and returns `job_id` immediately. Pass `is_image_gen=True` (and optional `output_path`) for heavy image jobs. |
 | `codex_poll` | Polls an async job (`wait_seconds` 0–120 for clean long-polling). Returns live `elapsed_seconds`, `session_id`, `tool_events_tail`, and `partial_reply` while running, then the full result once complete. |
 | `codex_cancel` | Cancels a running async job and terminates its spawned process tree. |
 | `codex_generate_image` | Quick synchronous image generation/editing (`default timeout_seconds=165`) using Codex's built-in `image_gen` tool, tracking only images created under `$CODEX_HOME/generated_images/<session_id>/` and copying to `output_path` if specified. |

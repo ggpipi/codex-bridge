@@ -19,9 +19,12 @@ Use the `codex-bridge` MCP tools (`codex_health`, `codex_list_sessions`,
   or `codex_generate_image` (default `timeout_seconds=165`).
 - **Heavy / multi-step tasks (>2 min)** — e.g. large codebase reviews, Blender
   or build scripts, multi-tool runs, or slow image edits: **prefer `codex_start`
-  + `codex_poll(job_id, wait_seconds=45)`** (up to `wait_seconds=120` per poll)
+  (omit `timeout_seconds` so it defaults to `0` = no time limit!) +
+  `codex_poll(job_id, wait_seconds=45)`** (up to `wait_seconds=120` per poll)
   so Antigravity's 3-minute per-call MCP transport timeout never cuts off Codex
-  mid-run. Use `codex_cancel(job_id)` to abort a stuck or unwanted job.
+  mid-run. Do not set arbitrary caps like `600` or `900` unless the user
+  explicitly requests a deadline. Use `codex_cancel(job_id)` to abort a stuck
+  or unwanted job.
 
 ## Multi-Turn Mutual Dialogue Protocol
 

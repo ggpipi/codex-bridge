@@ -329,6 +329,46 @@ class CodexBridgeTests(unittest.TestCase):
                 self.assertFalse(cancelled["ok"])
                 self.assertEqual(cancelled["status"], "cancelled")
 
+    def test_async_unlimited_timeout_never_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            jobs_dir = base / "jobs"
+            fake_home = base / "codex_home"
+            fake_home.mkdir()
+            wrapper = _write_fake_codex_wrapper(
+                base,
+                """
+                import json, sys, time
+                sys.stdin.read()
+                print(json.dumps({"type": "thread.started", "thread_id": "t-unlim"}), flush=True)
+                time.sleep(30)
+                """,
+            )
+            env = {
+                "CODEX_CLI_PATH": str(wrapper),
+                "CODEX_HOME": str(fake_home),
+                "CODEX_BRIDGE_JOBS_DIR": str(jobs_dir),
+            }
+            with mock.patch.dict(os.environ, env):
+                started = asyncio.run(mod.codex_start("long task"))
+                self.assertTrue(started["ok"])
+                self.assertIsNone(started["timeout_seconds"])
+                self.assertTrue(started["unlimited"])
+
+                # Simulate a job that has already been running for 2 hours.
+                meta = mod._load_job_meta(started["job_id"])
+                assert meta is not None
+                meta["started_at"] = time.time() - 7200
+                mod._save_job_meta(started["job_id"], meta)
+
+                polled = asyncio.run(mod.codex_poll(started["job_id"], wait_seconds=0))
+                self.assertTrue(polled["ok"])
+                self.assertEqual(polled["status"], "running")
+                self.assertGreaterEqual(polled["elapsed_seconds"], 7190)
+
+                cancelled = asyncio.run(mod.codex_cancel(started["job_id"]))
+                self.assertEqual(cancelled["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

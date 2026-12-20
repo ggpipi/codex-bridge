@@ -430,9 +430,12 @@ def _start_codex_job_sync(
     images: list[str] | None = None,
     output_path: str | None = None,
     is_image_gen: bool = False,
-    timeout_seconds: int = 600,
+    timeout_seconds: int | None = 0,
 ) -> dict[str, Any]:
-    """Launch `codex exec` using file-backed stdin/stdout/stderr (no pipe deadlocks)."""
+    """Launch `codex exec` using file-backed stdin/stdout/stderr (no pipe deadlocks).
+
+    Pass `timeout_seconds=0` (or `<= 0` / `None`) for no elapsed-time limit.
+    """
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "Prompt must not be empty."}
     if sandbox not in VALID_SANDBOXES:
@@ -525,6 +528,9 @@ def _start_codex_job_sync(
         return {"ok": False, "error": f"Failed to launch Codex: {exc}", "codex_exe": str(codex_exe)}
 
     now = time.time()
+    normalized_timeout = (
+        None if (timeout_seconds is None or timeout_seconds <= 0) else max(10, int(timeout_seconds))
+    )
     meta: dict[str, Any] = {
         "job_id": job_id,
         "job_dir": str(job_dir),
@@ -537,7 +543,7 @@ def _start_codex_job_sync(
         "before_target_mtime": before_target_mtime,
         "before_images": before_images,
         "started_at": now,
-        "timeout_seconds": max(10, timeout_seconds),
+        "timeout_seconds": normalized_timeout,
         "turn_seen_at": None,
         "result": None,
     }
@@ -552,6 +558,7 @@ def _start_codex_job_sync(
         "pid": proc.pid,
         "session_id": cleaned_sid or None,
         "timeout_seconds": meta["timeout_seconds"],
+        "unlimited": meta["timeout_seconds"] is None,
         "codex_exe": str(codex_exe),
         "started_at": _format_epoch_iso(now),
     }
@@ -595,7 +602,13 @@ def _poll_job_once_sync(job_id: str) -> dict[str, Any]:
         meta["turn_seen_at"] = now
         _save_job_meta(job_id, meta)
 
-    timed_out = running and elapsed >= float(meta["timeout_seconds"])
+    timeout_limit = meta.get("timeout_seconds")
+    timed_out = (
+        running
+        and timeout_limit is not None
+        and float(timeout_limit) > 0
+        and elapsed >= float(timeout_limit)
+    )
     grace_expired = (
         running
         and turn_done
@@ -759,6 +772,7 @@ def _run_codex_turn_sync(
     timeout_seconds: int = 150,
 ) -> dict[str, Any]:
     """Execute one synchronous turn using the pipe-safe job runner."""
+    effective_timeout = 150 if (timeout_seconds is None or timeout_seconds <= 0) else max(10, int(timeout_seconds))
     started = _start_codex_job_sync(
         prompt=prompt,
         session_id=session_id,
@@ -769,11 +783,11 @@ def _run_codex_turn_sync(
         images=images,
         output_path=output_path,
         is_image_gen=is_image_gen,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=effective_timeout,
     )
     if not started.get("ok"):
         return started
-    return _wait_for_job_sync(started["job_id"], wait_seconds=max(10, timeout_seconds) + 10.0)
+    return _wait_for_job_sync(started["job_id"], wait_seconds=effective_timeout + 10.0)
 
 
 @mcp.tool()
@@ -950,13 +964,14 @@ async def codex_start(
     images: list[str] | None = None,
     output_path: str | None = None,
     is_image_gen: bool = False,
-    timeout_seconds: int = 600,
+    timeout_seconds: int = 0,
 ) -> dict[str, Any]:
     """Start a Codex turn asynchronously and return `job_id` immediately.
 
-    Use this with `codex_poll` for tasks that may take longer than 2.5 minutes (avoids
-    MCP client 3-minute per-call timeouts). Set `is_image_gen=True` (and optionally
-    `output_path`) for long image generation or editing jobs.
+    Defaults to `timeout_seconds=0` (no elapsed-time limit) so complex tasks run until
+    completion or explicit `codex_cancel`. Use with `codex_poll` to avoid MCP client
+    3-minute per-call timeouts. Set `is_image_gen=True` (and optionally `output_path`)
+    for long image generation or editing jobs.
     """
     effective_sandbox = "workspace-write" if is_image_gen else sandbox
     return await anyio.to_thread.run_sync(
